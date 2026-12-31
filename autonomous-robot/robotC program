@@ -1,0 +1,368 @@
+#pragma config(Sensor, in1,     analog1,       sensorAnalog)
+#pragma config(Sensor, dgtl1,   lmtSwitch,     sensorTouch)
+#pragma config(Sensor, dgtl5,   sonarSensor,   sensorSONAR_inch)
+#pragma config(Sensor, dgtl10,  digital10,     sensorDigitalOut)
+#pragma config(Sensor, dgtl11,  digital11,     sensorDigitalOut)
+#pragma config(Sensor, dgtl12,  digital12,     sensorDigitalOut)
+#pragma config(Motor,  port1,   rightMotor,    tmotorVex393_HBridge, openLoop, reversed)
+#pragma config(Motor,  port6,   armMotor,      tmotorVex393_MC29, openLoop)
+#pragma config(Motor,  port10,  leftMotor,     tmotorVex393_HBridge, openLoop, reversed)
+
+// states:
+// (1) Red approach,
+// (2) press + verify red OFF,
+// (3) Green approach,
+// (4) press + clamp green,
+// (5) drag green backward with REAR sonar,
+// (6) stop all motors.
+
+int ambient_level = 800;
+int slow_level = 3000;
+int expose_time = 7;     //play around with this, determines sensitivity of photodiodes, larger detects further away
+int steer_sensitivity = 30;
+int forward_speed = 55;
+int slow_speed = 45;
+int spin_speed = 40;
+int right_command_sign = -1;
+int left_command_sign = 1;
+int steering_polarity = -1;
+
+int red_present_level = 1500;
+int red_confirm_scans = 5;
+int max_red_attempts = 6;
+int red_press_power = 80;
+int red_press_ms = 600;
+int red_retract_ms = 550;			// How much time given for the arm to come back up after pressing button
+int red_retreat_power = 50;
+int red_clearance_ms = 500;
+
+int green_clamp_power = 55;
+int green_clamp_ms = 450;
+int green_hold_power = 0;
+
+int reverse_power = 45;
+int exit_timeout_ms = 90000;   // time for how long robot spends trying to exit
+long search_timeout_ms = 90000;   // time for each beacon search.
+
+int state = 1;
+int saw_red = 0;
+int red_attempts = 0;
+int debug_count = 0;
+
+int PD0, PD1, PD2, PD3, PD4, PD5, PD6, PD7;
+int PD_sum = 0;
+int max_no = 0;
+int max_val = 0;
+
+int limit_pwm(int v)
+{
+    if(v > 127) return 127;
+    if(v < -127) return -127;
+    return v;
+}
+
+void DriveRaw(int right, int left)
+{
+    motor[rightMotor] = limit_pwm(right * right_command_sign);
+    motor[leftMotor] = limit_pwm(left * left_command_sign);
+}
+
+void Stop_Drive()
+{
+    DriveRaw(0, 0);
+}
+
+int Expose_and_read()
+{
+    SensorValue[digital11] = 1;
+    wait1Msec(5);
+    SensorValue[digital11] = 0;
+    wait1Msec(expose_time);
+    return SensorValue[analog1];
+}
+
+void ReadPD()
+{
+    SensorValue[digital11] = 1;
+    SensorValue[digital12] = 1;
+    SensorValue[digital12] = 0;
+    wait1Msec(5);
+    SensorValue[digital11] = 0;
+    wait1Msec(expose_time);
+
+    PD0 = SensorValue[analog1];
+    PD1 = Expose_and_read();
+    PD2 = Expose_and_read();
+    PD3 = Expose_and_read();
+    PD4 = Expose_and_read();
+    PD5 = Expose_and_read();
+    PD6 = Expose_and_read();
+    PD7 = Expose_and_read();
+    PD_sum = PD0 + PD1 + PD2 + PD3 + PD4 + PD5 + PD6 + PD7;
+}
+
+void Find_max()
+{
+    max_no = 0;
+    max_val = PD0;
+    if(PD1 > max_val) { max_val = PD1; max_no = 1; }
+    if(PD2 > max_val) { max_val = PD2; max_no = 2; }
+    if(PD3 > max_val) { max_val = PD3; max_no = 3; }
+    if(PD4 > max_val) { max_val = PD4; max_no = 4; }
+    if(PD5 > max_val) { max_val = PD5; max_no = 5; }
+    if(PD6 > max_val) { max_val = PD6; max_no = 6; }
+    if(PD7 > max_val) { max_val = PD7; max_no = 7; }
+}
+
+void Move()
+{
+    int error = (4 - max_no) * steering_polarity;
+    int steer = error * steer_sensitivity;
+    int speed = forward_speed;
+
+    if(PD_sum < ambient_level)
+    {
+        speed = 0;
+        steer = -spin_speed;
+    }
+    else if(PD_sum > slow_level)
+    {
+        speed = slow_speed;
+    }
+
+    if(speed > 0)
+    {
+        int maxSteer = speed / 2;
+        if(steer > maxSteer) steer = maxSteer;
+        if(steer < -maxSteer) steer = -maxSteer;
+    }
+    DriveRaw(steer + speed, steer - speed);
+}
+
+void DriveBackward(int power)
+{
+    DriveRaw(-power, power);
+}
+
+void LogTracking()
+{
+    if(debug_count == 0)
+    {
+        writeDebugStreamLine("STATE:%d SUM:%d PD:%d R:%d L:%d LIMIT:%d",
+           state, PD_sum, max_no, motor[rightMotor], motor[leftMotor],
+           SensorValue[lmtSwitch]);
+    }
+    debug_count++;
+    if(debug_count >= 10) debug_count = 0;
+}
+
+int RedIsOff()
+{
+    int i;
+    int consecutive_low = 0;
+    if(saw_red == 0) return 0;
+
+    for(i = 0; i < red_confirm_scans; i++)
+    {
+        ReadPD();
+        if(PD_sum < ambient_level)
+            consecutive_low++;
+        else
+            consecutive_low = 0;
+        wait1Msec(60);
+    }
+    return (consecutive_low == red_confirm_scans);
+}
+
+
+
+void ReverseWithRearSonar()
+{
+    int distance;
+    int clearScans = 0;
+    int openingFound = 0;
+
+    clearTimer(T2);
+
+    while(time1[T2] < exit_timeout_ms)
+    {
+        distance = SensorValue[sonarSensor];
+
+        // spin search for opening
+        if(openingFound == 0)
+        {
+            if(distance >= 50)
+            {
+                clearScans++;
+            }
+            else
+            {
+                clearScans = 0;
+            }
+
+            if(clearScans >= 2)
+            {
+                Stop_Drive();
+                wait1Msec(150);
+                openingFound = 1;
+                clearScans = 0;
+            }
+            else
+            {
+                // spin right for opening detection
+                DriveRaw(-35, -35);
+            }
+        }
+
+        // reverse towards opening
+        else
+        {
+            if(distance > 0 && distance < 18)
+            {
+                // wall detection
+                Stop_Drive();
+                openingFound = 0;
+                clearScans = 0;
+            }
+            else
+            {
+                DriveBackward(reverse_power);
+            }
+        }
+
+        wait1Msec(75);
+    }
+    Stop_Drive();
+}
+
+task main()
+{
+    Stop_Drive();
+    motor[armMotor] = 0;
+    SensorValue[digital10] = 0;  // Red beacon 1 kHz.
+    wait1Msec(500);
+    state = 1;
+    saw_red = 0;
+    red_attempts = 0;
+    clearTimer(T1);
+
+    while(state == 1)
+    {
+        if(time1[T1] >= search_timeout_ms)
+        {
+            Stop_Drive();
+            state = 6;
+            break;
+        }
+        if(SensorValue[lmtSwitch] == 1)
+        {
+            Stop_Drive();
+            if(saw_red == 1) state = 2;
+            else state = 6;
+            break;
+        }
+        ReadPD();
+        Find_max();
+        if(PD_sum > red_present_level) saw_red = 1;
+        if(SensorValue[lmtSwitch] == 1)
+        {
+            Stop_Drive();
+            if(saw_red == 1) state = 2;
+            else state = 6;
+        }
+        else Move();
+        LogTracking();
+        wait1Msec(10);
+    }
+
+    while(state == 2 && red_attempts < max_red_attempts)
+    {
+        Stop_Drive();
+        red_attempts++;
+        motor[armMotor] = red_press_power;
+        wait1Msec(red_press_ms);
+        motor[armMotor] = -110; // Retract arm
+        wait1Msec(red_retract_ms);
+        motor[armMotor] = 0;
+        wait1Msec(250);
+
+        if(RedIsOff() == 1)
+        {
+            state = 3;
+            writeDebugStreamLine("RED OFF CONFIRMED");
+        }
+        else
+        {
+            writeDebugStreamLine("RED STILL ON, ATTEMPT %d", red_attempts);
+            if(red_attempts >= max_red_attempts)
+                state = 6;
+        }
+    }
+
+    if(state == 3)
+    {
+        clearTimer(T2);
+        DriveBackward(red_retreat_power);
+        while(SensorValue[lmtSwitch] == 1 && time1[T2] < 2500)
+            wait1Msec(10);
+        Stop_Drive();
+        if(SensorValue[lmtSwitch] == 1)
+        {
+            state = 6;
+            writeDebugStreamLine("ABORT: LIMIT STUCK");
+        }
+        else
+        {
+            DriveBackward(red_retreat_power);
+            wait1Msec(red_clearance_ms);
+            Stop_Drive();
+            SensorValue[digital10] = 1; // Green beacon 10 kHz.
+            wait1Msec(500);
+            clearTimer(T1);
+        }
+    }
+
+    while(state == 3)
+    {
+        if(time1[T1] >= search_timeout_ms)
+        {
+            Stop_Drive();
+            state = 6;
+            break;
+        }
+        if(SensorValue[lmtSwitch] == 1)
+        {
+            Stop_Drive();
+            state = 4;
+            break;
+        }
+        ReadPD();
+        Find_max();
+        if(SensorValue[lmtSwitch] == 1)
+        {
+            Stop_Drive();
+            state = 4;
+        }
+        else Move();
+        LogTracking();
+        wait1Msec(10);
+    }
+
+    if(state == 4)
+    {
+        Stop_Drive();
+        motor[armMotor] = green_clamp_power;
+        wait1Msec(green_clamp_ms);
+        motor[armMotor] = green_hold_power;
+        state = 5;
+    }
+
+    if(state == 5)
+    {
+    	 ReverseWithRearSonar();
+       state = 6;
+    }
+
+    Stop_Drive();
+    motor[armMotor] = 0;
+}
